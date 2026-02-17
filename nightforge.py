@@ -3,11 +3,12 @@
 NightForge — Autonomous Game Agent Orchestrator (MVP)
 
 Reads a game prompt, plans, generates code, builds, tests, fixes, and repeats
-until a playable Godot game exists or tokens run out.
+until a playable Godot game exists or rate limits pause the run.
+
+Uses the Claude Code CLI — works with your Pro subscription, no API key needed.
 
 Usage:
-    export ANTHROPIC_API_KEY="sk-ant-..."
-    python nightforge.py [--prompt prompt.md] [--resume]
+    python nightforge.py [--prompt prompt.md] [--resume] [--model sonnet]
 """
 
 import argparse
@@ -20,12 +21,6 @@ import textwrap
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-
-try:
-    import anthropic
-except ImportError:
-    print("Install the Anthropic SDK: pip install anthropic")
-    sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -41,16 +36,12 @@ CHANGELOG_FILE = Path("CHANGELOG.md")
 DECISIONS_FILE = STATE_DIR / "decisions.json"
 
 MAX_RETRIES_PER_TASK = 5
-TOKEN_BUDGET_HARD_CAP = 2_000_000  # total tokens before forced pause
-TOKEN_BUDGET_SOFT_CAP = int(TOKEN_BUDGET_HARD_CAP * 0.90)
 
 GODOT_BIN = os.environ.get("GODOT_PATH", "godot")
 
-# Model routing
-MODEL_PLAN = "claude-opus-4-20250514"
-MODEL_CODE = "claude-opus-4-20250514"
-MODEL_DIAGNOSE = "claude-sonnet-4-20250514"
-MODEL_SIMPLE = "claude-haiku-3-5-20241022"
+# Rate limit wait schedule (seconds): 2m, 5m, 10m, 15m, then 30m repeating
+RATE_LIMIT_WAITS = [120, 300, 600, 900, 1800]
+MAX_RATE_LIMIT_RETRIES = 10  # total retries before saving & exiting
 
 
 # ---------------------------------------------------------------------------
@@ -69,7 +60,7 @@ class StateManager:
         self.deferred: list[dict] = []
         self.decisions: list[dict] = []
         self.changelog: list[dict] = []
-        self.token_usage: dict[str, int] = {"input": 0, "output": 0}
+        self.llm_calls: int = 0
         self.phase: str = "init"
         self.current_task_id: str | None = None
 
@@ -83,7 +74,7 @@ class StateManager:
             "tasks": self.tasks,
             "completed": self.completed,
             "deferred": self.deferred,
-            "token_usage": self.token_usage,
+            "llm_calls": self.llm_calls,
         }
         CHECKPOINT_FILE.write_text(json.dumps(data, indent=2))
         self._save_decisions()
@@ -100,7 +91,7 @@ class StateManager:
         self.tasks = data.get("tasks", [])
         self.completed = data.get("completed", [])
         self.deferred = data.get("deferred", [])
-        self.token_usage = data.get("token_usage", {"input": 0, "output": 0})
+        self.llm_calls = data.get("llm_calls", 0)
         print(f"[state] Resumed from checkpoint — {len(self.completed)} done, "
               f"{len(self.tasks)} remaining")
         return True
@@ -163,64 +154,114 @@ class StateManager:
         filepath = ERROR_LOG_DIR / f"{task['id']}_attempt_{attempt}.txt"
         filepath.write_text(error)
 
-    # -- Token tracking --
-
-    def track_tokens(self, input_tokens: int, output_tokens: int):
-        self.token_usage["input"] += input_tokens
-        self.token_usage["output"] += output_tokens
-
-    def total_tokens(self) -> int:
-        return self.token_usage["input"] + self.token_usage["output"]
-
-    def budget_ok(self) -> bool:
-        return self.total_tokens() < TOKEN_BUDGET_SOFT_CAP
-
-    def budget_exhausted(self) -> bool:
-        return self.total_tokens() >= TOKEN_BUDGET_HARD_CAP
+    def track_call(self):
+        self.llm_calls += 1
 
 
 # ---------------------------------------------------------------------------
-# LLM Interface
+# LLM Interface  (Claude Code CLI — uses your Pro subscription)
 # ---------------------------------------------------------------------------
 
 class LLM:
-    """Thin wrapper around the Anthropic API with retry logic."""
+    """Calls Claude via the Claude Code CLI. No API key — uses your Pro sub."""
 
-    def __init__(self, state: StateManager):
-        self.client = anthropic.Anthropic()
+    def __init__(self, state: StateManager, model: str = "sonnet"):
         self.state = state
+        self.model = model
+        self._verify_cli()
 
-    def call(self, model: str, system: str, prompt: str,
-             max_tokens: int = 8192) -> str:
-        """Make an API call with exponential backoff on rate limits."""
-        for attempt in range(5):
+    def _verify_cli(self):
+        """Check that the claude CLI is installed and reachable."""
+        if not shutil.which("claude"):
+            print("\n[error] 'claude' CLI not found!")
+            print("  Install:  npm install -g @anthropic-ai/claude-code")
+            print("  Auth:     claude login")
+            sys.exit(1)
+
+    def call(self, system: str, prompt: str) -> str:
+        """Call Claude CLI with automatic rate-limit waiting.
+
+        Pipes the prompt via stdin to avoid command-line length limits.
+        Uses --system-prompt for the system role.
+        Automatically waits and retries when rate-limited.
+        """
+        for attempt in range(MAX_RATE_LIMIT_RETRIES):
             try:
-                resp = self.client.messages.create(
-                    model=model,
-                    max_tokens=max_tokens,
-                    system=system,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                # Track usage
-                self.state.track_tokens(
-                    resp.usage.input_tokens, resp.usage.output_tokens
-                )
-                return resp.content[0].text
+                cmd = [
+                    "claude", "-p",
+                    "--output-format", "text",
+                    "--model", self.model,
+                ]
+                if system:
+                    cmd.extend(["--system-prompt", system])
 
-            except anthropic.RateLimitError:
-                wait = 2 ** (attempt + 1)
-                print(f"[llm] Rate limited — waiting {wait}s (attempt {attempt+1}/5)")
-                time.sleep(wait)
+                # Pipe the prompt via stdin (avoids OS command-line length limits)
+                result = subprocess.run(
+                    cmd,
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    timeout=600,  # 10 minute timeout per call
+                )
 
-            except anthropic.APIStatusError as e:
-                if e.status_code == 529:  # overloaded
-                    wait = 2 ** (attempt + 1)
-                    print(f"[llm] API overloaded — waiting {wait}s")
+                output = result.stdout.strip()
+                stderr = result.stderr.strip()
+
+                # Detect rate limiting
+                if self._is_rate_limited(output, stderr, result.returncode):
+                    wait = self._wait_time(attempt)
+                    mins = wait // 60
+                    print(f"[llm] Rate limited — waiting {mins}m "
+                          f"(attempt {attempt + 1}/{MAX_RATE_LIMIT_RETRIES})")
+                    self.state.save_checkpoint()
                     time.sleep(wait)
-                else:
-                    raise
+                    continue
 
-        raise RuntimeError("LLM call failed after 5 retries")
+                if result.returncode != 0 and not output:
+                    raise RuntimeError(
+                        f"Claude CLI error (exit {result.returncode}): "
+                        f"{stderr or 'unknown error'}"
+                    )
+
+                if not output:
+                    raise RuntimeError("Claude CLI returned empty response")
+
+                self.state.track_call()
+                return output
+
+            except subprocess.TimeoutExpired:
+                print(f"[llm] Request timed out — retrying "
+                      f"(attempt {attempt + 1}/{MAX_RATE_LIMIT_RETRIES})")
+                continue
+
+        # All retries exhausted — save state so user can resume later
+        self.state.save_checkpoint()
+        raise RuntimeError(
+            f"Rate limited after {MAX_RATE_LIMIT_RETRIES} retries (~{self._total_wait_mins()}m of waiting). "
+            f"State saved — run with --resume later."
+        )
+
+    def _is_rate_limited(self, stdout: str, stderr: str, rc: int) -> bool:
+        """Detect rate limiting from CLI output."""
+        combined = (stdout + " " + stderr).lower()
+        indicators = [
+            "rate limit", "rate_limit", "too many requests",
+            "usage limit", "overloaded", "try again later",
+            "429", "capacity", "throttl",
+        ]
+        return any(ind in combined for ind in indicators)
+
+    def _wait_time(self, attempt: int) -> int:
+        """Progressive wait: 2m, 5m, 10m, 15m, then 30m repeating."""
+        idx = min(attempt, len(RATE_LIMIT_WAITS) - 1)
+        return RATE_LIMIT_WAITS[idx]
+
+    def _total_wait_mins(self) -> int:
+        """Total minutes spent waiting across all retries."""
+        total = 0
+        for i in range(MAX_RATE_LIMIT_RETRIES):
+            total += self._wait_time(i)
+        return total // 60
 
 
 # ---------------------------------------------------------------------------
@@ -359,10 +400,10 @@ def git_commit(message: str):
 class NightForgeAgent:
     """The autonomous game-building agent."""
 
-    def __init__(self, prompt: str, resume: bool = False):
+    def __init__(self, prompt: str, resume: bool = False, model: str = "sonnet"):
         self.prompt = prompt
         self.state = StateManager()
-        self.llm = LLM(self.state)
+        self.llm = LLM(self.state, model=model)
         self.engine = GodotEngine()
         self.resume = resume
 
@@ -370,6 +411,7 @@ class NightForgeAgent:
         """Main entry point."""
         print("=" * 60)
         print("  NIGHTFORGE — Autonomous Game Agent")
+        print(f"  Model: {self.llm.model}  |  Pro subscription (no API key)")
         print("=" * 60)
 
         if self.resume and self.state.load_checkpoint():
@@ -413,10 +455,8 @@ Return ONLY the JSON array, no other text."""
 
         print("[plan] Generating task breakdown...")
         plan_json = self.llm.call(
-            MODEL_PLAN,
             "You are a game architect. Return only valid JSON.",
             plan_prompt,
-            max_tokens=8192,
         )
 
         # Parse the plan
@@ -451,19 +491,6 @@ Return ONLY the JSON array, no other text."""
         print("\n[phase] Core Loop")
 
         while True:
-            # Budget check
-            if self.state.budget_exhausted():
-                print("[budget] Hard cap reached — pausing")
-                self._pause_for_tokens()
-                continue
-
-            if not self.state.budget_ok():
-                print("[budget] Soft cap reached — saving state")
-                self.state.save_checkpoint()
-                self._generate_progress_report()
-                self._pause_for_tokens()
-                continue
-
             # Get next task
             task = self.state.pop_task()
             if task is None:
@@ -473,9 +500,25 @@ Return ONLY the JSON array, no other text."""
             print(f"\n{'─' * 50}")
             print(f"[task] {task['id']}: {task['title']}")
             print(f"       Attempt {task['attempts'] + 1}/{task['max_attempts']}")
+            print(f"       CLI calls so far: {self.state.llm_calls}")
             print(f"{'─' * 50}")
 
-            success = self._execute_task(task)
+            try:
+                success = self._execute_task(task)
+            except RuntimeError as e:
+                error_msg = str(e).lower()
+                if "rate limit" in error_msg:
+                    # Rate limit exhausted all retries — save and exit
+                    print(f"\n[pause] {e}")
+                    print("[pause] Run with --resume when ready.")
+                    self.state.tasks.insert(0, task)  # put task back
+                    self.state.save_checkpoint()
+                    self._generate_progress_report()
+                    sys.exit(0)
+                else:
+                    # Non-rate-limit CLI error — treat as task failure
+                    task["last_error"] = str(e)
+                    success = False
 
             if success:
                 self.state.complete_task(task, f"Implemented {task['title']}")
@@ -494,7 +537,7 @@ Return ONLY the JSON array, no other text."""
                 self.state.save_checkpoint()
 
     def _execute_task(self, task: dict) -> bool:
-        """Execute a single task through the generate→build→test→fix cycle."""
+        """Execute a single task through the generate->build->test->fix cycle."""
         task["attempts"] += 1
 
         # Build context: list of existing files
@@ -557,8 +600,7 @@ Rules:
 Output ONLY the file blocks, no explanations."""
 
         print("[gen] Generating code...")
-        response = self.llm.call(MODEL_CODE, "You are a Godot 4 expert.",
-                                  code_prompt, max_tokens=16384)
+        response = self.llm.call("You are a Godot 4 expert.", code_prompt)
 
         # Parse and write files
         files_written = self._parse_and_write_files(response)
@@ -602,7 +644,7 @@ Output ONLY the file blocks, no explanations."""
         return files_written
 
     def _attempt_fix(self, task: dict, error: str, files: list[str]) -> bool:
-        """Ask a cheaper model to diagnose and fix an error."""
+        """Ask Claude to diagnose and fix an error."""
         print("[fix] Attempting automatic fix...")
 
         file_contents = ""
@@ -628,10 +670,8 @@ Fix the error. Output the corrected files using this exact format:
 Output ONLY the corrected files, no explanations."""
 
         response = self.llm.call(
-            MODEL_DIAGNOSE,
             "You are a Godot 4 debugging expert. Fix the error.",
             fix_prompt,
-            max_tokens=8192,
         )
 
         fixed_files = self._parse_and_write_files(response)
@@ -648,22 +688,6 @@ Output ONLY the corrected files, no explanations."""
             self.state.log_error(task, task["attempts"], f"Fix failed:\n{output}")
             return False
 
-    # -- Pause / Resume --
-
-    def _pause_for_tokens(self):
-        """Save state and wait for token budget to refresh."""
-        self.state.save_checkpoint()
-        self._generate_progress_report()
-
-        print("\n[pause] Token budget exhausted. Saving state and pausing.")
-        print("[pause] The agent will resume automatically when tokens refresh.")
-        print(f"[pause] Total tokens used: {self.state.total_tokens():,}")
-        print(f"[pause] Checkpoint saved to: {CHECKPOINT_FILE}")
-
-        # In a real deployment, this would sleep and poll.
-        # For MVP, we just exit and the user re-runs with --resume.
-        sys.exit(0)
-
     # -- Phase 2: Finalize --
 
     def _phase_finalize(self):
@@ -679,7 +703,7 @@ Output ONLY the corrected files, no explanations."""
         print("=" * 60)
         print(f"  Tasks completed: {len(self.state.completed)}")
         print(f"  Tasks deferred:  {len(self.state.deferred)}")
-        print(f"  Total tokens:    {self.state.total_tokens():,}")
+        print(f"  CLI calls made:  {self.state.llm_calls}")
         print(f"  Project:         {PROJECT_DIR}/")
         print(f"  Report:          {REPORTS_DIR}/final_report.md")
         print(f"  Changelog:       {CHANGELOG_FILE}")
@@ -698,7 +722,7 @@ Generated: {datetime.now(timezone.utc).isoformat()}
 - Tasks completed: {len(self.state.completed)}
 - Tasks remaining: {len(self.state.tasks)}
 - Tasks deferred: {len(self.state.deferred)}
-- Tokens used: {self.state.total_tokens():,}
+- CLI calls made: {self.state.llm_calls}
 
 ## Completed Tasks
 """
@@ -739,10 +763,8 @@ Write a report with these sections:
 Keep it concise and actionable."""
 
         summary = self.llm.call(
-            MODEL_SIMPLE,
             "You are a technical writer summarizing a game development project.",
             summary_prompt,
-            max_tokens=4096,
         )
 
         report = f"""# NightForge Final Report
@@ -751,7 +773,7 @@ Generated: {datetime.now(timezone.utc).isoformat()}
 ## Build Statistics
 - Tasks completed: {len(self.state.completed)}
 - Tasks deferred: {len(self.state.deferred)}
-- Total tokens used: {self.state.total_tokens():,}
+- CLI calls made: {self.state.llm_calls}
 
 {summary}
 """
@@ -769,6 +791,9 @@ def main():
                         help="Path to the game prompt file (default: prompt.md)")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from last checkpoint")
+    parser.add_argument("--model", default="sonnet",
+                        help="Claude model to use (default: sonnet). "
+                             "Options: sonnet, opus, haiku")
     args = parser.parse_args()
 
     # Read prompt
@@ -787,7 +812,7 @@ def main():
         # for potential re-planning
         prompt = prompt_path.read_text().strip() if prompt_path.exists() else ""
 
-    agent = NightForgeAgent(prompt, resume=args.resume)
+    agent = NightForgeAgent(prompt, resume=args.resume, model=args.model)
     agent.run()
 
 

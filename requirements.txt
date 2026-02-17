@@ -1,1 +1,8 @@
-anthropic>=0.40.0
+# No Python dependencies required!
+# NightForge uses the Claude Code CLI (claude) which runs on your Pro subscription.
+#
+# Prerequisites:
+#   1. Node.js 18+  — https://nodejs.org
+#   2. Claude Code   — npm install -g @anthropic-ai/claude-code
+#   3. Authenticate  — claude login
+#   4. (Optional) Godot 4 — for syntax checking
